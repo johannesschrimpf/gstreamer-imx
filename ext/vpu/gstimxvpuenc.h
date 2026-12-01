@@ -98,6 +98,23 @@ struct _GstImxVpuEnc
 	/* Copy of the GstVideoInfo that describes the raw input frames. */
 	GstVideoInfo in_video_info;
 
+	/* The layout the libimxvpuapi encoder reads input frames with: the
+	 * plane strides and offsets of the frame_encoding_framebuffer_metrics
+	 * in current_stream_info, and the minimum size that layout needs.
+	 * The encoder does not know the layout of the frames it is given, so
+	 * an input frame laid out differently (for example a decoder's frame
+	 * with padding rows, passed on with a GstVideoMeta) is copied into a
+	 * buffer from input_frame_pool that has this layout. Only valid if
+	 * encoder_input_layout_known is TRUE (it is FALSE for tiled formats,
+	 * which are passed to the encoder as they are). */
+	GstVideoInfo encoder_input_video_info;
+	gboolean encoder_input_layout_known;
+	/* Pool for input frame copies. Created in gst_imx_vpu_enc_set_format(). */
+	GstBufferPool *input_frame_pool;
+	/* Set once the first input frame copy since the last
+	 * gst_imx_vpu_enc_set_format() call was logged. */
+	gboolean input_frame_copy_logged;
+
 	/* The frame type that identifies a keyframe. If the codec supports
 	 * IDR frames, then this is set to IMX_VPU_API_FRAME_TYPE_IDR,
 	 * otherwise it is set to IMX_VPU_API_FRAME_TYPE_I. This field is

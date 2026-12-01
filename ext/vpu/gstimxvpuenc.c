@@ -98,6 +98,11 @@ static gboolean gst_imx_vpu_enc_flush(GstVideoEncoder *encoder);
 static gboolean gst_imx_vpu_enc_propose_allocation(GstVideoEncoder *encoder, GstQuery *query);
 
 static gboolean gst_imx_vpu_enc_create_dma_buffer_pool(GstImxVpuEnc *imx_vpu_enc);
+static GstBufferPool* gst_imx_vpu_enc_create_pool(GstImxVpuEnc *imx_vpu_enc, gsize buffer_size);
+static void gst_imx_vpu_enc_set_encoder_input_layout(GstImxVpuEnc *imx_vpu_enc);
+static void gst_imx_vpu_enc_get_plane_layout(GstImxVpuEnc *imx_vpu_enc, GstBuffer *buffer, gint strides[GST_VIDEO_MAX_PLANES], gsize offsets[GST_VIDEO_MAX_PLANES]);
+static gboolean gst_imx_vpu_enc_has_encoder_input_layout(GstImxVpuEnc *imx_vpu_enc, GstBuffer *buffer);
+static GstFlowReturn gst_imx_vpu_enc_copy_to_encoder_input_layout(GstImxVpuEnc *imx_vpu_enc, GstBuffer *input_buffer, GstBuffer **copied_buffer);
 static void gst_imx_vpu_enc_free_fb_pool_dmabuffers(GstImxVpuEnc *imx_vpu_enc);
 static GstFlowReturn gst_imx_vpu_enc_encode_queued_frames(GstImxVpuEnc *imx_vpu_enc);
 
@@ -146,6 +151,10 @@ static void gst_imx_vpu_enc_init(GstImxVpuEnc *imx_vpu_enc)
 	imx_vpu_enc->uploader = NULL;
 	imx_vpu_enc->uploaded_buffers_table = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)gst_buffer_unref);
 	imx_vpu_enc->fb_pool_buffers = NULL;
+
+	imx_vpu_enc->encoder_input_layout_known = FALSE;
+	imx_vpu_enc->input_frame_pool = NULL;
+	imx_vpu_enc->input_frame_copy_logged = FALSE;
 
 	imx_vpu_enc->fatal_error_cannot_encode = FALSE;
 }
@@ -385,6 +394,12 @@ static gboolean gst_imx_vpu_enc_stop(GstVideoEncoder *encoder)
 		imx_vpu_enc->dma_buffer_pool = NULL;
 	}
 
+	if (imx_vpu_enc->input_frame_pool != NULL)
+	{
+		gst_object_unref(GST_OBJECT(imx_vpu_enc->input_frame_pool));
+		imx_vpu_enc->input_frame_pool = NULL;
+	}
+
 	if (imx_vpu_enc->stream_buffer != NULL)
 	{
 		gst_memory_unref(imx_vpu_enc->stream_buffer);
@@ -438,6 +453,15 @@ static gboolean gst_imx_vpu_enc_set_format(GstVideoEncoder *encoder, GstVideoCod
 		gst_object_unref(imx_vpu_enc->dma_buffer_pool);
 		imx_vpu_enc->dma_buffer_pool = NULL;
 	}
+
+	if (imx_vpu_enc->input_frame_pool != NULL)
+	{
+		gst_object_unref(imx_vpu_enc->input_frame_pool);
+		imx_vpu_enc->input_frame_pool = NULL;
+	}
+
+	imx_vpu_enc->encoder_input_layout_known = FALSE;
+	imx_vpu_enc->input_frame_copy_logged = FALSE;
 
 
 	/* Begin filling the open_params. */
@@ -506,6 +530,21 @@ static gboolean gst_imx_vpu_enc_set_format(GstVideoEncoder *encoder, GstVideoCod
 		ImxVpuApiEncStreamInfo const *new_stream_info = imx_vpu_api_enc_get_stream_info(imx_vpu_enc->encoder);
 		g_assert(new_stream_info != NULL);
 		imx_vpu_enc->current_stream_info = *new_stream_info;
+	}
+
+
+	/* Find out which layout the encoder reads input frames with, and
+	 * create the pool for copies of frames that are laid out differently. */
+	gst_imx_vpu_enc_set_encoder_input_layout(imx_vpu_enc);
+	if (imx_vpu_enc->encoder_input_layout_known)
+	{
+		imx_vpu_enc->input_frame_pool = gst_imx_vpu_enc_create_pool(imx_vpu_enc, GST_VIDEO_INFO_SIZE(&(imx_vpu_enc->encoder_input_video_info)));
+		if (imx_vpu_enc->input_frame_pool == NULL)
+		{
+			GST_ERROR_OBJECT(imx_vpu_enc, "could not create input frame pool");
+			ret = FALSE;
+			goto finish;
+		}
 	}
 
 
@@ -610,7 +649,13 @@ static GstFlowReturn gst_imx_vpu_enc_handle_frame(GstVideoEncoder *encoder, GstV
 
 		GST_LOG_OBJECT(imx_vpu_enc, "about to prepare and queue frame with number #%" G_GUINT32_FORMAT " for encoding", cur_frame->system_frame_number);
 
-		flow_ret = gst_imx_dma_buffer_uploader_perform(imx_vpu_enc->uploader, cur_frame->input_buffer, &uploaded_input_buffer);
+		/* The encoder reads the frame with its own plane strides and offsets,
+		 * whatever the layout of the buffer is. Pass the buffer on as it is
+		 * only if it has that layout; copy it into one that has otherwise. */
+		if (!imx_vpu_enc->encoder_input_layout_known || gst_imx_vpu_enc_has_encoder_input_layout(imx_vpu_enc, cur_frame->input_buffer))
+			flow_ret = gst_imx_dma_buffer_uploader_perform(imx_vpu_enc->uploader, cur_frame->input_buffer, &uploaded_input_buffer);
+		else
+			flow_ret = gst_imx_vpu_enc_copy_to_encoder_input_layout(imx_vpu_enc, cur_frame->input_buffer, &uploaded_input_buffer);
 		if (G_UNLIKELY(flow_ret != GST_FLOW_OK))
 			goto finish;
 
@@ -730,7 +775,9 @@ static gboolean gst_imx_vpu_enc_propose_allocation(GstVideoEncoder *encoder, Gst
 	if (!GST_VIDEO_ENCODER_CLASS(gst_imx_vpu_enc_parent_class)->propose_allocation(encoder, query))
 		return FALSE;
 
-	/* Inform upstream that we can handle GstVideoMeta. */
+	/* Inform upstream that we can handle GstVideoMeta. Frames whose plane
+	 * strides and offsets differ from the ones the encoder reads with
+	 * are copied in gst_imx_vpu_enc_handle_frame(). */
 	gst_query_add_allocation_meta(query, GST_VIDEO_META_API_TYPE, 0);
 
 	return TRUE;
@@ -739,50 +786,228 @@ static gboolean gst_imx_vpu_enc_propose_allocation(GstVideoEncoder *encoder, Gst
 
 static gboolean gst_imx_vpu_enc_create_dma_buffer_pool(GstImxVpuEnc *imx_vpu_enc)
 {
+	g_assert(imx_vpu_enc->dma_buffer_pool == NULL);
+
+	imx_vpu_enc->dma_buffer_pool = gst_imx_vpu_enc_create_pool(imx_vpu_enc, imx_vpu_enc->current_stream_info.min_framebuffer_size);
+
+	return (imx_vpu_enc->dma_buffer_pool != NULL);
+}
+
+
+static GstBufferPool* gst_imx_vpu_enc_create_pool(GstImxVpuEnc *imx_vpu_enc, gsize buffer_size)
+{
+	GstBufferPool *pool;
 	GstStructure *pool_config;
 	GstAllocationParams alloc_params;
-	gboolean ret = TRUE;
-
-	g_assert(imx_vpu_enc->dma_buffer_pool == NULL);
 
 	memset(&alloc_params, 0, sizeof(alloc_params));
 	alloc_params.align = imx_vpu_enc->current_stream_info.framebuffer_alignment;
 	if (alloc_params.align > 0)
 		alloc_params.align--;
 
-	imx_vpu_enc->dma_buffer_pool = gst_buffer_pool_new();
+	pool = gst_buffer_pool_new();
 
-	pool_config = gst_buffer_pool_get_config(imx_vpu_enc->dma_buffer_pool);
+	pool_config = gst_buffer_pool_get_config(pool);
 	g_assert(pool_config != NULL);
-	gst_buffer_pool_config_set_params(pool_config, NULL, imx_vpu_enc->current_stream_info.min_framebuffer_size, 0, 0);
+	gst_buffer_pool_config_set_params(pool_config, NULL, buffer_size, 0, 0);
 	gst_buffer_pool_config_set_allocator(pool_config, imx_vpu_enc->default_dma_buf_allocator, &alloc_params);
-	if (!gst_buffer_pool_set_config(imx_vpu_enc->dma_buffer_pool, pool_config))
+	if (!gst_buffer_pool_set_config(pool, pool_config))
 	{
 		GST_ERROR_OBJECT(imx_vpu_enc, "could not set DMA buffer pool configuration");
 		goto error;
 	}
 
-	if (!gst_buffer_pool_set_active(imx_vpu_enc->dma_buffer_pool, TRUE))
+	if (!gst_buffer_pool_set_active(pool, TRUE))
 	{
 		GST_ERROR_OBJECT(imx_vpu_enc, "could not activate DMA buffer pool");
 		goto error;
 	}
 
-
-finish:
-	return ret;
+	return pool;
 
 
 error:
-	if (imx_vpu_enc->dma_buffer_pool != NULL)
+	gst_object_unref(GST_OBJECT(pool));
+	return NULL;
+}
+
+
+static void gst_imx_vpu_enc_set_encoder_input_layout(GstImxVpuEnc *imx_vpu_enc)
+{
+	ImxVpuApiFramebufferMetrics const *fb_metrics = &(imx_vpu_enc->current_stream_info.frame_encoding_framebuffer_metrics);
+	GstVideoInfo *info = &(imx_vpu_enc->encoder_input_video_info);
+	guint num_planes;
+	gsize size;
+
+	*info = imx_vpu_enc->in_video_info;
+
+	/* Tiled frames are passed to the encoder as they are, as before. Plane
+	 * strides of tiled formats are not byte counts in GstVideoInfo. */
+	if (GST_VIDEO_FORMAT_INFO_IS_TILED(info->finfo))
 	{
-		gst_object_unref(GST_OBJECT(imx_vpu_enc->dma_buffer_pool));
-		imx_vpu_enc->dma_buffer_pool = NULL;
+		imx_vpu_enc->encoder_input_layout_known = FALSE;
+		return;
 	}
 
-	ret = FALSE;
+	num_planes = GST_VIDEO_INFO_N_PLANES(info);
 
-	goto finish;
+	/* GstVideoInfo planes are in the order of the libimxvpuapi frame planes:
+	 * Y (or the only plane of packed and RGB formats), then U (or the
+	 * interleaved UV plane of semi-planar formats), then V. The size is
+	 * where the last plane the encoder reads ends. */
+	GST_VIDEO_INFO_PLANE_OFFSET(info, 0) = fb_metrics->y_offset;
+	GST_VIDEO_INFO_PLANE_STRIDE(info, 0) = fb_metrics->y_stride;
+	size = fb_metrics->y_offset + fb_metrics->y_size;
+
+	if (num_planes >= 2)
+	{
+		GST_VIDEO_INFO_PLANE_OFFSET(info, 1) = fb_metrics->u_offset;
+		GST_VIDEO_INFO_PLANE_STRIDE(info, 1) = fb_metrics->uv_stride;
+		size = MAX(size, fb_metrics->u_offset + fb_metrics->uv_size);
+	}
+
+	if (num_planes >= 3)
+	{
+		GST_VIDEO_INFO_PLANE_OFFSET(info, 2) = fb_metrics->v_offset;
+		GST_VIDEO_INFO_PLANE_STRIDE(info, 2) = fb_metrics->uv_stride;
+		size = MAX(size, fb_metrics->v_offset + fb_metrics->uv_size);
+	}
+
+	GST_VIDEO_INFO_SIZE(info) = size;
+	imx_vpu_enc->encoder_input_layout_known = TRUE;
+
+	GST_DEBUG_OBJECT(
+		imx_vpu_enc,
+		"encoder reads input frames with plane strides %d/%d/%d, plane offsets %" G_GSIZE_FORMAT "/%" G_GSIZE_FORMAT "/%" G_GSIZE_FORMAT " and a minimum size of %" G_GSIZE_FORMAT " byte(s)",
+		GST_VIDEO_INFO_PLANE_STRIDE(info, 0), GST_VIDEO_INFO_PLANE_STRIDE(info, 1), GST_VIDEO_INFO_PLANE_STRIDE(info, 2),
+		GST_VIDEO_INFO_PLANE_OFFSET(info, 0), GST_VIDEO_INFO_PLANE_OFFSET(info, 1), GST_VIDEO_INFO_PLANE_OFFSET(info, 2),
+		size
+	);
+}
+
+
+/* Plane strides and offsets of a buffer: the ones of its
+ * GstVideoMeta, or the ones of the caps if it has none. */
+static void gst_imx_vpu_enc_get_plane_layout(GstImxVpuEnc *imx_vpu_enc, GstBuffer *buffer, gint strides[GST_VIDEO_MAX_PLANES], gsize offsets[GST_VIDEO_MAX_PLANES])
+{
+	GstVideoMeta const *video_meta = gst_buffer_get_video_meta(buffer);
+	guint plane_index;
+
+	for (plane_index = 0; plane_index < GST_VIDEO_MAX_PLANES; ++plane_index)
+	{
+		strides[plane_index] = (video_meta != NULL) ? video_meta->stride[plane_index] : GST_VIDEO_INFO_PLANE_STRIDE(&(imx_vpu_enc->in_video_info), plane_index);
+		offsets[plane_index] = (video_meta != NULL) ? video_meta->offset[plane_index] : GST_VIDEO_INFO_PLANE_OFFSET(&(imx_vpu_enc->in_video_info), plane_index);
+	}
+}
+
+
+static gboolean gst_imx_vpu_enc_has_encoder_input_layout(GstImxVpuEnc *imx_vpu_enc, GstBuffer *buffer)
+{
+	GstVideoInfo const *encoder_info = &(imx_vpu_enc->encoder_input_video_info);
+	gint strides[GST_VIDEO_MAX_PLANES];
+	gsize offsets[GST_VIDEO_MAX_PLANES];
+	guint plane_index;
+
+	/* The encoder gets the physical address where the DMA buffer behind the
+	 * first memory starts, and reads all planes relative to that address. */
+	if (gst_buffer_n_memory(buffer) != 1)
+		return FALSE;
+
+	if (gst_buffer_peek_memory(buffer, 0)->offset != 0)
+		return FALSE;
+
+	if (gst_buffer_get_size(buffer) < GST_VIDEO_INFO_SIZE(encoder_info))
+		return FALSE;
+
+	gst_imx_vpu_enc_get_plane_layout(imx_vpu_enc, buffer, strides, offsets);
+
+	for (plane_index = 0; plane_index < GST_VIDEO_INFO_N_PLANES(encoder_info); ++plane_index)
+	{
+		if ((strides[plane_index] != GST_VIDEO_INFO_PLANE_STRIDE(encoder_info, plane_index))
+		 || (offsets[plane_index] != GST_VIDEO_INFO_PLANE_OFFSET(encoder_info, plane_index)))
+			return FALSE;
+	}
+
+	return TRUE;
+}
+
+
+static GstFlowReturn gst_imx_vpu_enc_copy_to_encoder_input_layout(GstImxVpuEnc *imx_vpu_enc, GstBuffer *input_buffer, GstBuffer **copied_buffer)
+{
+	GstFlowReturn flow_ret;
+	GstBuffer *buffer = NULL;
+	GstVideoFrame in_frame, out_frame;
+	gboolean copied;
+
+	if (!imx_vpu_enc->input_frame_copy_logged)
+	{
+		GstVideoInfo const *encoder_info = &(imx_vpu_enc->encoder_input_video_info);
+		gint strides[GST_VIDEO_MAX_PLANES];
+		gsize offsets[GST_VIDEO_MAX_PLANES];
+
+		gst_imx_vpu_enc_get_plane_layout(imx_vpu_enc, input_buffer, strides, offsets);
+
+		GST_INFO_OBJECT(
+			imx_vpu_enc,
+			"input frames are not laid out the way the encoder reads them; copying them. "
+			"Input frames: %u memory block(s), the first at offset %" G_GSIZE_FORMAT ", %" G_GSIZE_FORMAT " byte(s), "
+			"plane strides %d/%d/%d, plane offsets %" G_GSIZE_FORMAT "/%" G_GSIZE_FORMAT "/%" G_GSIZE_FORMAT ". "
+			"Encoder: 1 memory block at offset 0, at least %" G_GSIZE_FORMAT " byte(s), "
+			"plane strides %d/%d/%d, plane offsets %" G_GSIZE_FORMAT "/%" G_GSIZE_FORMAT "/%" G_GSIZE_FORMAT,
+			gst_buffer_n_memory(input_buffer),
+			(gst_buffer_n_memory(input_buffer) > 0) ? gst_buffer_peek_memory(input_buffer, 0)->offset : 0,
+			gst_buffer_get_size(input_buffer),
+			strides[0], strides[1], strides[2],
+			offsets[0], offsets[1], offsets[2],
+			GST_VIDEO_INFO_SIZE(encoder_info),
+			GST_VIDEO_INFO_PLANE_STRIDE(encoder_info, 0), GST_VIDEO_INFO_PLANE_STRIDE(encoder_info, 1), GST_VIDEO_INFO_PLANE_STRIDE(encoder_info, 2),
+			GST_VIDEO_INFO_PLANE_OFFSET(encoder_info, 0), GST_VIDEO_INFO_PLANE_OFFSET(encoder_info, 1), GST_VIDEO_INFO_PLANE_OFFSET(encoder_info, 2)
+		);
+
+		imx_vpu_enc->input_frame_copy_logged = TRUE;
+	}
+
+	flow_ret = gst_buffer_pool_acquire_buffer(imx_vpu_enc->input_frame_pool, &buffer, NULL);
+	if (G_UNLIKELY(flow_ret != GST_FLOW_OK))
+	{
+		GST_ERROR_OBJECT(imx_vpu_enc, "could not acquire buffer for input frame copy: %s", gst_flow_get_name(flow_ret));
+		return flow_ret;
+	}
+
+	/* gst_video_frame_map() uses the GstVideoMeta of input_buffer if
+	 * it has one, and in_video_info if not. The copied buffer has
+	 * no GstVideoMeta, so it is mapped with the encoder's layout. */
+	if (!gst_video_frame_map(&in_frame, &(imx_vpu_enc->in_video_info), input_buffer, GST_MAP_READ))
+	{
+		GST_ERROR_OBJECT(imx_vpu_enc, "could not map input frame for copying");
+		gst_buffer_unref(buffer);
+		return GST_FLOW_ERROR;
+	}
+
+	if (!gst_video_frame_map(&out_frame, &(imx_vpu_enc->encoder_input_video_info), buffer, GST_MAP_WRITE))
+	{
+		GST_ERROR_OBJECT(imx_vpu_enc, "could not map buffer for input frame copy");
+		gst_video_frame_unmap(&in_frame);
+		gst_buffer_unref(buffer);
+		return GST_FLOW_ERROR;
+	}
+
+	copied = gst_video_frame_copy(&out_frame, &in_frame);
+
+	gst_video_frame_unmap(&out_frame);
+	gst_video_frame_unmap(&in_frame);
+
+	if (!copied)
+	{
+		GST_ERROR_OBJECT(imx_vpu_enc, "could not copy input frame");
+		gst_buffer_unref(buffer);
+		return GST_FLOW_ERROR;
+	}
+
+	GST_LOG_OBJECT(imx_vpu_enc, "copied input frame into buffer %" GST_PTR_FORMAT, (gpointer)buffer);
+
+	*copied_buffer = buffer;
+	return GST_FLOW_OK;
 }
 
 
